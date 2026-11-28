@@ -129,6 +129,7 @@ def save_proforma(num, company, total, currency, date_of_reference=None, note=No
 def save_proforma_items(proforma_id, items, currency, lang):
     """Save every line of the proforma to fatture_proforma_items (one row per line)."""
     if not proforma_id:
+        st.error("❌ Proforma saved, but its id could not be read back, so the line items were NOT saved.")
         return
     rows = []
     for pos, it in enumerate(items, start=1):
@@ -396,6 +397,39 @@ with col_l:
         st.session_state.language = None
         st.session_state.line_items = []
         st.rerun()
+
+APP_VERSION = "lines-v3 (2026-11-28)"
+st.caption(f"App version: {APP_VERSION}")
+with st.expander("🔧 Check line-item saving"):
+    st.caption("Writes a temporary test row to fatture_proforma_items with this app's key, reads it back and removes it.")
+    if st.button("Run check", key="diag_items"):
+        items_url = f"{SUPABASE_URL}/rest/v1/fatture_proforma_items"
+        try:
+            g = requests.get(f"{SUPABASE_URL}/rest/v1/fatture_proforma", headers=HDR,
+                             params={"select": "id", "order": "created_at.desc", "limit": "1"})
+            latest = g.json()[0]["id"] if g.ok and g.json() else None
+        except Exception as e:
+            latest = None
+            st.error(f"Could not read fatture_proforma: {e}")
+        if not latest:
+            st.error("No pro forma found to attach the test row to.")
+        else:
+            probe = {"proforma_id": latest, "position": 999, "description": "__probe__", "qty": 1, "unit_price": 0}
+            w = requests.post(items_url, headers={**HDR, "Prefer": "return=representation"}, json=[probe])
+            if w.ok:
+                st.success("✅ Writing to fatture_proforma_items works.")
+            else:
+                st.error(f"❌ Writing failed: {w.status_code} {w.text}")
+            rd = requests.get(items_url, headers=HDR, params={"description": "eq.__probe__", "select": "id"})
+            if rd.ok and rd.json():
+                st.success("✅ Reading from fatture_proforma_items works.")
+            else:
+                st.error(f"❌ Reading failed or found nothing: {rd.status_code} {rd.text[:200]}")
+            dl = requests.delete(items_url, headers=HDR, params={"description": "eq.__probe__"})
+            if dl.ok:
+                st.caption("Test row removed.")
+            else:
+                st.warning(f"Test row could not be removed ({dl.status_code}); delete rows with description __probe__ in Supabase.")
 
 # ── 1. DATE & NUMBER ────────────────────────
 st.subheader(f"1. {L['date']} & {L['nlabel']}")
