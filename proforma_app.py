@@ -114,9 +114,52 @@ def save_proforma(num, company, total, currency, date_of_reference=None, note=No
             "payment_terms": payment_terms,
         }
     )
+    load_existing_numbers.clear()
     if not r.ok:
         st.warning(f"⚠️ Could not save: {r.status_code} {r.text}")
-    load_existing_numbers.clear()
+        return None
+    try:
+        data = r.json()
+        if isinstance(data, list) and data:
+            return data[0].get("id")
+    except ValueError:
+        pass
+    return None
+
+def save_proforma_items(proforma_id, items, currency, lang):
+    """Save every line of the proforma to fatture_proforma_items (one row per line)."""
+    if not proforma_id:
+        return
+    rows = []
+    for pos, it in enumerate(items, start=1):
+        desc = (it.get("description") or "").strip()
+        if not desc:
+            continue
+        prod = PMAP.get(it.get("product_idx", 0)) or {}
+        if prod:   # catalogue item: keep both languages
+            desc_en = prod.get("description_eng") or prod.get("description") or ""
+            desc_it = prod.get("description") or ""
+        else:      # custom item: only the language it was typed in
+            desc_en = desc if lang == "en" else ""
+            desc_it = desc if lang == "it" else ""
+        rows.append({
+            "proforma_id":    proforma_id,
+            "position":       pos,
+            "product_id":     str(prod["id"]) if prod.get("id") is not None else None,
+            "description":    desc_en,
+            "description_it": desc_it,
+            "details":        (it.get("details") or "").strip(),
+            "qty":            it.get("qty", 0),
+            "unit_price":     it.get("unit_price", 0),
+            "currency":       currency,
+            "language":       lang,
+        })
+    if not rows:
+        return
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/fatture_proforma_items",
+                      headers={**HDR, "Prefer": "return=minimal"}, json=rows)
+    if not r.ok:
+        st.warning(f"⚠️ Proforma saved, but its line items could not be saved: {r.status_code} {r.text}")
 
 def save_delivery_term(term):
     if term in load_delivery_terms(): return
@@ -707,10 +750,11 @@ if st.button(L["gen"], type="primary", use_container_width=True, disabled=not nu
     buf = io.BytesIO()
     doc.save(buf); buf.seek(0)
 
-    save_proforma(pnum, company, grand_total, currency,
-                  date_of_reference=sel_date.isoformat(),
-                  note=note.strip() if note else None,
-                  payment_terms=pay)
+    proforma_id = save_proforma(pnum, company, grand_total, currency,
+                                date_of_reference=sel_date.isoformat(),
+                                note=note.strip() if note else None,
+                                payment_terms=pay)
+    save_proforma_items(proforma_id, valid, currency, LANG)
 
     if company.strip():
         save_customer(company, full_name, sal, address, city, zip_code, country)
