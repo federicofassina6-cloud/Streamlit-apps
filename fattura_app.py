@@ -7,6 +7,7 @@ from docx.oxml import OxmlElement
 from docx.shared import Pt
 from datetime import date
 import io
+import json
 import requests
 
 st.set_page_config(page_title="Fattura Generator", layout="wide")
@@ -84,13 +85,62 @@ def load_proforma():
         rows, err = sb_get(PROFORMA_TABLE, {"select": "*"})
     return rows, err
 
-def load_proforma_items(pf_id):
-    params = {PROFORMA_ITEMS_FK: f"eq.{pf_id}", "select": "*", "order": "created_at.asc"}
-    rows, err = sb_get(PROFORMA_ITEMS_TABLE, params)
-    if err:
-        params.pop("order")
-        rows, err = sb_get(PROFORMA_ITEMS_TABLE, params)
-    return rows, err
+ITEMS_TABLE_CANDIDATES = [
+    "fatture_proforma_items", "fattura_proforma_items", "proforma_items",
+    "fatture_proforma_righe", "fatture_proforma_lines", "proforma_lines",
+    "proforma_line_items", "proforma_invoice_items", "proforma_righe", "proforma_rows",
+]
+ITEMS_FK_CANDIDATES = [
+    "proforma_id", "fattura_proforma_id", "fatture_proforma_id",
+    "proforma_invoice_id", "fattura_pro_forma_id", "fattura_id",
+]
+
+def load_proforma_items(pf):
+    """Find the line items of a pro forma record. Returns (rows, error_or_None).
+    Tries: items stored inside the record, the configured table/column, then common names."""
+    def finish(rows, source):
+        st.session_state["_pf_items_source"] = source
+        rows = [r for r in rows if isinstance(r, dict)]
+        if rows and any("created_at" in r for r in rows):
+            rows.sort(key=lambda r: str(r.get("created_at") or ""))
+        return rows, None
+
+    # 1) items stored inside the pro forma record itself (json column)
+    for key in ("items", "line_items", "righe", "lines"):
+        v = pf.get(key)
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                v = None
+        if isinstance(v, list) and v:
+            return finish(v, f"column `{key}`")
+
+    # 2) separate items table
+    pf_id = pf.get("id")
+    cfg_table = (st.session_state.get("pf_items_table") or PROFORMA_ITEMS_TABLE).strip()
+    cfg_fk    = (st.session_state.get("pf_items_fk") or PROFORMA_ITEMS_FK).strip()
+    tables = list(dict.fromkeys([cfg_table] + ITEMS_TABLE_CANDIDATES))
+    fks    = list(dict.fromkeys([cfg_fk] + ITEMS_FK_CANDIDATES))
+
+    tried, empty_hit = [], None
+    for table in tables:
+        for fk in fks:
+            rows, err = sb_get(table, {fk: f"eq.{pf_id}", "select": "*"})
+            if err:
+                if "PGRST205" in err:      # table does not exist: skip to the next table
+                    tried.append(f"`{table}` does not exist")
+                    break
+                tried.append(f"`{table}.{fk}` not usable")
+                continue
+            if rows:
+                return finish(rows, f"table `{table}` (column `{fk}`)")
+            if empty_hit is None:
+                empty_hit = (table, fk)
+    if empty_hit:
+        st.session_state["_pf_items_source"] = f"table `{empty_hit[0]}` (column `{empty_hit[1]}`)"
+        return [], None
+    return [], "No items table found. Tried: " + "; ".join(tried[:8])
 
 def pf_number(p):
     return p.get("invoice_number") or p.get("proforma_number") or p.get("number") or ""
@@ -498,7 +548,8 @@ if doc_source == SOURCE_PF:
             amount = ""
             if p.get("total_amount") is not None:
                 amount = f" — {p.get('currency') or ''} {to_float(p.get('total_amount')):,.2f}".replace("  ", " ")
-            return f"{pf_number(p)} — {p.get('client_company','')}{amount} ({created})"
+            status = f" · {p.get('status')}" if p.get("status") else ""
+            return f"{pf_number(p)} — {(p.get('client_company') or '').strip()}{amount} ({created}){status}"
 
         with col_pf:
             sel_pf_id = st.selectbox("Select Pro Forma", [None] + list(pf_by_id.keys()),
@@ -512,9 +563,10 @@ if doc_source == SOURCE_PF:
         col_imp, col_imp_msg = st.columns([2, 3])
         with col_imp:
             if st.button("⬇️ Import line items from this pro forma", key="import_pf_items"):
-                rows, err = load_proforma_items(pf.get("id"))
+                rows, err = load_proforma_items(pf)
                 if err:
-                    st.error(f"❌ Could not read `{PROFORMA_ITEMS_TABLE}`: {err}")
+                    st.error(f"❌ Could not find the line items of this pro forma. {err}")
+                    st.info("Open “⚙️ Pro forma source settings” below and enter the real items table name and the column that links to the pro forma.")
                 elif not rows:
                     st.warning("This pro forma has no line items in the database.")
                 else:
@@ -525,7 +577,13 @@ if doc_source == SOURCE_PF:
                     st.rerun()
         with col_imp_msg:
             if st.session_state.get("_imported_pf") == pf_id:
-                st.success(f"✅ {st.session_state.get('_imported_count', 0)} line(s) imported — review them in section 6.")
+                st.success(f"✅ {st.session_state.get('_imported_count', 0)} line(s) imported from "
+                           f"{st.session_state.get('_pf_items_source', 'the database')} — review them in section 6.")
+
+    with st.expander("⚙️ Pro forma source settings"):
+        st.caption("Only needed if the line items are not found automatically.")
+        st.text_input("Line items table", value=PROFORMA_ITEMS_TABLE, key="pf_items_table")
+        st.text_input("Column linking the items to the pro forma id", value=PROFORMA_ITEMS_FK, key="pf_items_fk")
 
 st.divider()
 
@@ -578,20 +636,22 @@ if selected_customer_idx > 0:
     default_salutation = cust.get("salutation","Mr.") or "Mr."
     default_full_name  = cust.get("contact_name","") or ""
 elif pf:
-    default_company = pf.get("client_company") or ""
-    default_address = pf.get("address") or ""
-    default_zip     = pf.get("zip") or ""
-    default_city    = pf.get("city") or ""
-    default_region  = pf.get("region") or ""
-    default_country = pf.get("country") or ""
-    # If the same company exists in the customers table, borrow VAT / contact details
+    default_company = (pf.get("client_company") or "").strip()
+    # fatture_proforma has no address / VAT columns, so take them from the matching customer
     matched = next((c for c in customers
-                    if (c.get("company_name") or "").strip().lower() == default_company.strip().lower()), None)
-    if matched:
-        default_vat        = matched.get("vat_number","") or ""
-        default_salutation = matched.get("salutation","Mr.") or "Mr."
-        default_full_name  = matched.get("contact_name","") or ""
-    default_vat = pf.get("vat_number") or default_vat
+                    if (c.get("company_name") or "").strip().lower() == default_company.lower()), None)
+    m = matched or {}
+    default_address = pf.get("address") or m.get("address") or ""
+    default_zip     = pf.get("zip") or m.get("zip") or ""
+    default_city    = pf.get("city") or m.get("city") or ""
+    default_region  = pf.get("region") or m.get("state") or ""
+    default_country = pf.get("country") or m.get("country") or ""
+    default_vat        = pf.get("vat_number") or m.get("vat_number") or ""
+    default_salutation = m.get("salutation") or "Mr."
+    default_full_name  = m.get("contact_name") or ""
+    if not matched:
+        st.caption("ℹ️ No customer with exactly this company name was found, so address and VAT are empty. "
+                   "Pick the customer above or fill them in.")
 
 tok = f"{pf_id}_{selected_customer_idx}"
 
