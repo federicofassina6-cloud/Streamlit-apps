@@ -157,9 +157,18 @@ def save_proforma_items(proforma_id, items, currency, lang):
     if not rows:
         return
     r = requests.post(f"{SUPABASE_URL}/rest/v1/fatture_proforma_items",
-                      headers={**HDR, "Prefer": "return=minimal"}, json=rows)
+                      headers={**HDR, "Prefer": "return=representation"}, json=rows)
     if not r.ok:
-        st.warning(f"⚠️ Proforma saved, but its line items could not be saved: {r.status_code} {r.text}")
+        st.error(f"❌ Proforma saved, but its {len(rows)} line item(s) could NOT be saved: {r.status_code} {r.text}")
+        return
+    try:
+        n = len(r.json())
+    except (ValueError, TypeError):
+        n = 0
+    if n == len(rows):
+        st.success(f"✅ {n} line item(s) saved with the proforma.")
+    else:
+        st.error(f"❌ Only {n} of {len(rows)} line item(s) were saved. Check the table permissions (RLS policy) in Supabase.")
 
 def save_delivery_term(term):
     if term in load_delivery_terms(): return
