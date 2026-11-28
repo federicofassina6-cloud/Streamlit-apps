@@ -7,7 +7,6 @@ from docx.oxml import OxmlElement
 from docx.shared import Pt
 from datetime import date
 import io
-import json
 import requests
 
 st.set_page_config(page_title="Fattura Generator", layout="wide")
@@ -61,8 +60,6 @@ HEADERS = {
 # ── PRO FORMA SOURCE CONFIG ──────────────────
 # Adjust these if your table / column names differ.
 PROFORMA_TABLE       = "fatture_proforma"        # header table
-PROFORMA_ITEMS_TABLE = "fatture_proforma_items"  # line items table
-PROFORMA_ITEMS_FK    = "fattura_proforma_id"     # column in items table pointing to the pro forma id
 
 def sb_get(table, params):
     """GET from Supabase. Returns (rows, error_message_or_None)."""
@@ -84,63 +81,6 @@ def load_proforma():
     if err:  # maybe there is no created_at column: retry without ordering
         rows, err = sb_get(PROFORMA_TABLE, {"select": "*"})
     return rows, err
-
-ITEMS_TABLE_CANDIDATES = [
-    "fatture_proforma_items", "fattura_proforma_items", "proforma_items",
-    "fatture_proforma_righe", "fatture_proforma_lines", "proforma_lines",
-    "proforma_line_items", "proforma_invoice_items", "proforma_righe", "proforma_rows",
-]
-ITEMS_FK_CANDIDATES = [
-    "proforma_id", "fattura_proforma_id", "fatture_proforma_id",
-    "proforma_invoice_id", "fattura_pro_forma_id", "fattura_id",
-]
-
-def load_proforma_items(pf):
-    """Find the line items of a pro forma record. Returns (rows, error_or_None).
-    Tries: items stored inside the record, the configured table/column, then common names."""
-    def finish(rows, source):
-        st.session_state["_pf_items_source"] = source
-        rows = [r for r in rows if isinstance(r, dict)]
-        if rows and any("created_at" in r for r in rows):
-            rows.sort(key=lambda r: str(r.get("created_at") or ""))
-        return rows, None
-
-    # 1) items stored inside the pro forma record itself (json column)
-    for key in ("items", "line_items", "righe", "lines"):
-        v = pf.get(key)
-        if isinstance(v, str):
-            try:
-                v = json.loads(v)
-            except ValueError:
-                v = None
-        if isinstance(v, list) and v:
-            return finish(v, f"column `{key}`")
-
-    # 2) separate items table
-    pf_id = pf.get("id")
-    cfg_table = (st.session_state.get("pf_items_table") or PROFORMA_ITEMS_TABLE).strip()
-    cfg_fk    = (st.session_state.get("pf_items_fk") or PROFORMA_ITEMS_FK).strip()
-    tables = list(dict.fromkeys([cfg_table] + ITEMS_TABLE_CANDIDATES))
-    fks    = list(dict.fromkeys([cfg_fk] + ITEMS_FK_CANDIDATES))
-
-    tried, empty_hit = [], None
-    for table in tables:
-        for fk in fks:
-            rows, err = sb_get(table, {fk: f"eq.{pf_id}", "select": "*"})
-            if err:
-                if "PGRST205" in err:      # table does not exist: skip to the next table
-                    tried.append(f"`{table}` does not exist")
-                    break
-                tried.append(f"`{table}.{fk}` not usable")
-                continue
-            if rows:
-                return finish(rows, f"table `{table}` (column `{fk}`)")
-            if empty_hit is None:
-                empty_hit = (table, fk)
-    if empty_hit:
-        st.session_state["_pf_items_source"] = f"table `{empty_hit[0]}` (column `{empty_hit[1]}`)"
-        return [], None
-    return [], "No items table found. Tried: " + "; ".join(tried[:8])
 
 def pf_number(p):
     return p.get("invoice_number") or p.get("proforma_number") or p.get("number") or ""
@@ -415,42 +355,6 @@ for _k, _e in enumerate(EXTRA_ITEMS):
 CURRENCIES = ["EUR", "USD", "GBP", "CHF", "CNY", "RUB", "— custom —"]
 HS_CODES   = ["8453.9000","8453.1000","8466.9195","8464.2019","8451.9000","8451.8030","— custom —"]
 
-def proforma_row_to_line(row):
-    """Convert a pro forma item row into a fattura line item dict."""
-    desc    = (row.get("description") or row.get("description_eng") or "").strip()
-    desc_it = (row.get("description_it") or "").strip()
-    line = {
-        "product_idx": 0,
-        "description": desc or desc_it,
-        "description_it": desc_it or desc,
-        "details": row.get("details") or "",
-        "details_it": row.get("details_it") or "",
-        "qty": to_float(row.get("qty"), 1.0),
-        "unit_price": to_float(row.get("unit_price"), 0.0),
-        "price_type": "Cliente",
-        "is_discount": False, "is_vat": False,
-        "discount_value": 0.0, "linked_anticipo": None,
-        "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
-    }
-    keys = [k.strip().lower() for k in (desc, desc_it) if k]
-    idx = next((PRODUCT_LOOKUP[k] for k in keys if k in PRODUCT_LOOKUP), None)
-    if idx:
-        p = PRODUCT_MAP[idx]
-        line["product_idx"]    = idx
-        line["description"]    = p.get("description_eng") or p["description"]
-        line["description_it"] = p.get("description", "")
-        line["price_client"]   = float(p.get("unit_price_client") or 0)
-        line["price_reseller"] = float(p.get("unit_price_reseller") or 0)
-        return line
-    xidx = next((EXTRA_LOOKUP[k] for k in keys if k in EXTRA_LOOKUP), None)
-    if xidx:
-        extra = EXTRA_ITEMS[xidx - EXTRA_ITEM_OFFSET]
-        line["product_idx"]    = xidx
-        line["description"]    = extra[0]
-        line["description_it"] = extra[1]
-        line["is_extra"]       = True
-    return line
-
 WIDGET_KEY_PREFIXES = ("fattura_prod_", "fattura_up_", "fattura_qty_", "fattura_desc_",
                        "fattura_details_", "anticipo_", "disc_val_")
 
@@ -560,30 +464,38 @@ if doc_source == SOURCE_PF:
         pf_id = str(pf.get("id"))
         st.caption(f"📋 Pro forma: **{pf_number(pf)}** | Client: **{pf.get('client_company','—')}** "
                    f"— client, terms and currency below are prefilled from it (you can still edit them).")
+        if pf.get("document_url"):
+            st.markdown(f"📎 [Open the pro forma PDF]({pf['document_url']})")
         col_imp, col_imp_msg = st.columns([2, 3])
         with col_imp:
-            if st.button("⬇️ Import line items from this pro forma", key="import_pf_items"):
-                rows, err = load_proforma_items(pf)
-                if err:
-                    st.error(f"❌ Could not find the line items of this pro forma. {err}")
-                    st.info("Open “⚙️ Pro forma source settings” below and enter the real items table name and the column that links to the pro forma.")
-                elif not rows:
-                    st.warning("This pro forma has no line items in the database.")
-                else:
-                    st.session_state.fattura_line_items = [proforma_row_to_line(r) for r in rows]
-                    clear_line_widget_state()
-                    st.session_state["_imported_pf"] = pf_id
-                    st.session_state["_imported_count"] = len(rows)
-                    st.rerun()
+            if st.button("⬇️ Add a line with the pro forma total", key="import_pf_total"):
+                num = pf_number(pf)
+                line = {
+                    "product_idx": 0,
+                    "description": f"Goods as per pro forma {num}",
+                    "description_it": f"Merce come da proforma {num}",
+                    "details": "", "details_it": "",
+                    "qty": 1.0,
+                    "unit_price": to_float(pf.get("total_amount"), 0.0),
+                    "price_type": "Cliente",
+                    "is_discount": False, "is_vat": False,
+                    "discount_value": 0.0, "linked_anticipo": None,
+                    "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
+                }
+                kept = [it for it in st.session_state.fattura_line_items
+                        if it.get("is_discount") or it.get("is_vat")
+                        or it.get("description", "").strip() or it.get("description_it", "").strip()
+                        or it.get("unit_price", 0)]
+                st.session_state.fattura_line_items = kept + [line]
+                clear_line_widget_state()
+                st.session_state["_imported_pf"] = pf_id
+                st.rerun()
         with col_imp_msg:
             if st.session_state.get("_imported_pf") == pf_id:
-                st.success(f"✅ {st.session_state.get('_imported_count', 0)} line(s) imported from "
-                           f"{st.session_state.get('_pf_items_source', 'the database')} — review them in section 6.")
-
-    with st.expander("⚙️ Pro forma source settings"):
-        st.caption("Only needed if the line items are not found automatically.")
-        st.text_input("Line items table", value=PROFORMA_ITEMS_TABLE, key="pf_items_table")
-        st.text_input("Column linking the items to the pro forma id", value=PROFORMA_ITEMS_FK, key="pf_items_fk")
+                st.success("✅ Line added — edit its description, quantity and price in section 6.")
+            else:
+                st.caption("The individual pro forma lines are not available in the database, so this adds one "
+                           "editable line with the pro forma total. Add or split the rest by hand.")
 
 st.divider()
 
