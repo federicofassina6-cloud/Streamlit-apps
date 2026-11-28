@@ -459,11 +459,42 @@ is_italian = lang == "🇮🇹 Italiano"
 
 st.divider()
 
+def import_proforma_lines(pf, pf_id):
+    """Replace the form lines with the saved lines of a pro forma (or one total line for old pro formas)."""
+    rows, err = load_proforma_items(pf.get("id"))
+    if rows:
+        new_lines = [proforma_row_to_line(r) for r in rows]
+        msg = f"✅ {len(new_lines)} line(s) imported from the pro forma — review them in section 6."
+    else:
+        num = pf_number(pf)
+        new_lines = [{
+            "product_idx": 0,
+            "description": f"Goods as per pro forma {num}",
+            "description_it": f"Merce come da proforma {num}",
+            "details": "", "details_it": "",
+            "qty": 1.0,
+            "unit_price": to_float(pf.get("total_amount"), 0.0),
+            "price_type": "Cliente",
+            "is_discount": False, "is_vat": False,
+            "discount_value": 0.0, "linked_anticipo": None,
+            "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
+        }]
+        msg = ("ℹ️ No saved lines found for this pro forma (it was created before lines were stored, "
+               "or they could not be read), so one line with its total was added. Edit or split it in section 6.")
+        if err:
+            msg += f" [{err[:150]}]"
+    st.session_state.fattura_line_items = new_lines + [
+        it for it in st.session_state.fattura_line_items if it.get("is_discount") or it.get("is_vat")]
+    clear_line_widget_state()
+    st.session_state["_pf_import_msg"] = (pf_id, msg)
+
 # ── 0. SOURCE: NEW OR FROM PRO FORMA ──
 st.subheader("0. Start from")
 SOURCE_NEW = "✏️ New fattura"
 SOURCE_PF  = "📋 Import from Pro Forma"
 doc_source = st.radio("Source", [SOURCE_NEW, SOURCE_PF], horizontal=True, key="doc_source")
+if doc_source == SOURCE_NEW:
+    st.session_state.pop("_pf_auto", None)
 
 pf = None          # selected pro forma record (or None)
 pf_id = "new"      # used to build widget keys so prefilled fields reset on change
@@ -508,36 +539,14 @@ if doc_source == SOURCE_PF:
         pf_id = str(pf.get("id"))
         st.caption(f"📋 Pro forma: **{pf_number(pf)}** | Client: **{pf.get('client_company','—')}** "
                    f"— client, terms and currency below are prefilled from it (you can still edit them).")
+        if st.session_state.get("_pf_auto") != pf_id:
+            st.session_state["_pf_auto"] = pf_id
+            import_proforma_lines(pf, pf_id)
+            st.rerun()
         col_imp, col_imp_msg = st.columns([2, 3])
         with col_imp:
-            if st.button("⬇️ Import line items from this pro forma", key="import_pf_items"):
-                rows, err = load_proforma_items(pf.get("id"))
-                if rows:
-                    new_lines = [proforma_row_to_line(r) for r in rows]
-                    msg = f"✅ {len(new_lines)} line(s) imported — review them in section 6."
-                else:
-                    # pro formas created before lines were stored: one line with the total instead
-                    num = pf_number(pf)
-                    new_lines = [{
-                        "product_idx": 0,
-                        "description": f"Goods as per pro forma {num}",
-                        "description_it": f"Merce come da proforma {num}",
-                        "details": "", "details_it": "",
-                        "qty": 1.0,
-                        "unit_price": to_float(pf.get("total_amount"), 0.0),
-                        "price_type": "Cliente",
-                        "is_discount": False, "is_vat": False,
-                        "discount_value": 0.0, "linked_anticipo": None,
-                        "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
-                    }]
-                    msg = ("ℹ️ This pro forma has no saved lines (it was created before lines were stored), "
-                           "so one line with its total was added. Edit or split it in section 6.")
-                    if err:
-                        msg += f" [{err[:120]}]"
-                st.session_state.fattura_line_items = new_lines + [
-                    it for it in st.session_state.fattura_line_items if it.get("is_discount") or it.get("is_vat")]
-                clear_line_widget_state()
-                st.session_state["_pf_import_msg"] = (pf_id, msg)
+            if st.button("🔄 Re-import line items", key="import_pf_items"):
+                import_proforma_lines(pf, pf_id)
                 st.rerun()
         with col_imp_msg:
             saved = st.session_state.get("_pf_import_msg")
