@@ -23,6 +23,12 @@ def fmt_price(n):
 def fmt_qty(n):
     return f"{n:.1f}".replace(".", ",")
 
+def to_float(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
 # ─────────────────────────────────────────────
 # PASSWORD GATE
 # ─────────────────────────────────────────────
@@ -50,6 +56,44 @@ HEADERS = {
     "Authorization": f"Bearer {SUPABASE_KEY}",
     "Content-Type": "application/json"
 }
+
+# ── PRO FORMA SOURCE CONFIG ──────────────────
+# Adjust these if your table / column names differ.
+PROFORMA_TABLE       = "fatture_proforma"        # header table
+PROFORMA_ITEMS_TABLE = "fatture_proforma_items"  # line items table
+PROFORMA_ITEMS_FK    = "fattura_proforma_id"     # column in items table pointing to the pro forma id
+
+def sb_get(table, params):
+    """GET from Supabase. Returns (rows, error_message_or_None)."""
+    try:
+        r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=HEADERS,
+                         params=params, timeout=15)
+    except requests.RequestException as e:
+        return [], f"Connection error: {e}"
+    if not r.ok:
+        return [], f"{r.status_code} {r.text}"
+    try:
+        data = r.json()
+    except ValueError:
+        return [], "Invalid response from Supabase"
+    return (data if isinstance(data, list) else []), None
+
+def load_proforma():
+    rows, err = sb_get(PROFORMA_TABLE, {"select": "*", "order": "created_at.desc"})
+    if err:  # maybe there is no created_at column: retry without ordering
+        rows, err = sb_get(PROFORMA_TABLE, {"select": "*"})
+    return rows, err
+
+def load_proforma_items(pf_id):
+    params = {PROFORMA_ITEMS_FK: f"eq.{pf_id}", "select": "*", "order": "created_at.asc"}
+    rows, err = sb_get(PROFORMA_ITEMS_TABLE, params)
+    if err:
+        params.pop("order")
+        rows, err = sb_get(PROFORMA_ITEMS_TABLE, params)
+    return rows, err
+
+def pf_number(p):
+    return p.get("invoice_number") or p.get("proforma_number") or p.get("number") or ""
 
 def get_next_invoice_number(fattura_type):
     year_2digit = date.today().strftime('%y')
@@ -298,8 +342,72 @@ for cat in CATEGORIES:
         PRODUCT_MAP[len(PRODUCT_NAMES)] = p
         PRODUCT_NAMES.append(label)
 
+# Lookup used to match imported pro forma lines to catalogue products
+PRODUCT_LOOKUP = {}
+for _idx, _p in PRODUCT_MAP.items():
+    for _name in (_p.get("description_eng"), _p.get("description")):
+        if _name:
+            PRODUCT_LOOKUP.setdefault(_name.strip().lower(), _idx)
+
+EXTRA_ITEMS = [
+    ("Packing charges", "Spese di imballaggio", "Packing charges", "Spese di imballaggio"),
+    ("Packing and shipping charges", "Spese di imballaggio e spedizione", "Packing and shipping charges", "Spese di imballaggio e spedizione"),
+    ("Shipping charges", "Spese di spedizione", "Shipping charges", "Spese di spedizione"),
+]
+EXTRA_ITEM_LABELS = [f"🇬🇧 {e[0]} / 🇮🇹 {e[1]}" for e in EXTRA_ITEMS]
+EXTRA_ITEM_OFFSET = len(PRODUCT_NAMES)
+ALL_ITEM_NAMES = PRODUCT_NAMES + EXTRA_ITEM_LABELS
+EXTRA_LOOKUP = {}
+for _k, _e in enumerate(EXTRA_ITEMS):
+    EXTRA_LOOKUP[_e[0].strip().lower()] = EXTRA_ITEM_OFFSET + _k
+    EXTRA_LOOKUP[_e[1].strip().lower()] = EXTRA_ITEM_OFFSET + _k
+
 CURRENCIES = ["EUR", "USD", "GBP", "CHF", "CNY", "RUB", "— custom —"]
 HS_CODES   = ["8453.9000","8453.1000","8466.9195","8464.2019","8451.9000","8451.8030","— custom —"]
+
+def proforma_row_to_line(row):
+    """Convert a pro forma item row into a fattura line item dict."""
+    desc    = (row.get("description") or row.get("description_eng") or "").strip()
+    desc_it = (row.get("description_it") or "").strip()
+    line = {
+        "product_idx": 0,
+        "description": desc or desc_it,
+        "description_it": desc_it or desc,
+        "details": row.get("details") or "",
+        "details_it": row.get("details_it") or "",
+        "qty": to_float(row.get("qty"), 1.0),
+        "unit_price": to_float(row.get("unit_price"), 0.0),
+        "price_type": "Cliente",
+        "is_discount": False, "is_vat": False,
+        "discount_value": 0.0, "linked_anticipo": None,
+        "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
+    }
+    keys = [k.strip().lower() for k in (desc, desc_it) if k]
+    idx = next((PRODUCT_LOOKUP[k] for k in keys if k in PRODUCT_LOOKUP), None)
+    if idx:
+        p = PRODUCT_MAP[idx]
+        line["product_idx"]    = idx
+        line["description"]    = p.get("description_eng") or p["description"]
+        line["description_it"] = p.get("description", "")
+        line["price_client"]   = float(p.get("unit_price_client") or 0)
+        line["price_reseller"] = float(p.get("unit_price_reseller") or 0)
+        return line
+    xidx = next((EXTRA_LOOKUP[k] for k in keys if k in EXTRA_LOOKUP), None)
+    if xidx:
+        extra = EXTRA_ITEMS[xidx - EXTRA_ITEM_OFFSET]
+        line["product_idx"]    = xidx
+        line["description"]    = extra[0]
+        line["description_it"] = extra[1]
+        line["is_extra"]       = True
+    return line
+
+WIDGET_KEY_PREFIXES = ("fattura_prod_", "fattura_up_", "fattura_qty_", "fattura_desc_",
+                       "fattura_details_", "anticipo_", "disc_val_")
+
+def clear_line_widget_state():
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(WIDGET_KEY_PREFIXES):
+            del st.session_state[k]
 
 # ─────────────────────────────────────────────
 # SESSION STATE
@@ -353,6 +461,74 @@ is_italian = lang == "🇮🇹 Italiano"
 
 st.divider()
 
+# ── 0. SOURCE: NEW OR FROM PRO FORMA ──
+st.subheader("0. Start from")
+SOURCE_NEW = "✏️ New fattura"
+SOURCE_PF  = "📋 Import from Pro Forma"
+doc_source = st.radio("Source", [SOURCE_NEW, SOURCE_PF], horizontal=True, key="doc_source")
+
+pf = None          # selected pro forma record (or None)
+pf_id = "new"      # used to build widget keys so prefilled fields reset on change
+
+if doc_source == SOURCE_PF:
+    if "proforma_db" not in st.session_state:
+        st.session_state.proforma_db, st.session_state.proforma_err = load_proforma()
+
+    col_pf, col_pf_refresh = st.columns([5, 1])
+    with col_pf_refresh:
+        st.write("")
+        if st.button("🔄", key="reload_proforma", help="Reload pro forma"):
+            st.session_state.proforma_db, st.session_state.proforma_err = load_proforma()
+            st.session_state.pop("proforma_picker", None)
+            st.rerun()
+
+    proforma_list = st.session_state.proforma_db
+    if st.session_state.get("proforma_err"):
+        st.error(f"❌ Could not read table `{PROFORMA_TABLE}`: {st.session_state.proforma_err}")
+    elif not proforma_list:
+        st.warning(f"No records found in `{PROFORMA_TABLE}`.")
+
+    if proforma_list:
+        pf_by_id = {p.get("id"): p for p in proforma_list}
+        def pf_label(pid):
+            if pid is None:
+                return "— select a pro forma —"
+            p = pf_by_id[pid]
+            created = str(p.get("created_at") or p.get("date_of_reference") or "")[:10]
+            amount = ""
+            if p.get("total_amount") is not None:
+                amount = f" — {p.get('currency') or ''} {to_float(p.get('total_amount')):,.2f}".replace("  ", " ")
+            return f"{pf_number(p)} — {p.get('client_company','')}{amount} ({created})"
+
+        with col_pf:
+            sel_pf_id = st.selectbox("Select Pro Forma", [None] + list(pf_by_id.keys()),
+                                     format_func=pf_label, key="proforma_picker")
+        pf = pf_by_id.get(sel_pf_id)
+
+    if pf:
+        pf_id = str(pf.get("id"))
+        st.caption(f"📋 Pro forma: **{pf_number(pf)}** | Client: **{pf.get('client_company','—')}** "
+                   f"— client, terms and currency below are prefilled from it (you can still edit them).")
+        col_imp, col_imp_msg = st.columns([2, 3])
+        with col_imp:
+            if st.button("⬇️ Import line items from this pro forma", key="import_pf_items"):
+                rows, err = load_proforma_items(pf.get("id"))
+                if err:
+                    st.error(f"❌ Could not read `{PROFORMA_ITEMS_TABLE}`: {err}")
+                elif not rows:
+                    st.warning("This pro forma has no line items in the database.")
+                else:
+                    st.session_state.fattura_line_items = [proforma_row_to_line(r) for r in rows]
+                    clear_line_widget_state()
+                    st.session_state["_imported_pf"] = pf_id
+                    st.session_state["_imported_count"] = len(rows)
+                    st.rerun()
+        with col_imp_msg:
+            if st.session_state.get("_imported_pf") == pf_id:
+                st.success(f"✅ {st.session_state.get('_imported_count', 0)} line(s) imported — review them in section 6.")
+
+st.divider()
+
 # ── 1. DATE, TYPE & NUMBER ──
 st.subheader("1. Date, Type & Invoice Number")
 col_d1, col_d2, col_d3 = st.columns(3)
@@ -366,7 +542,9 @@ with col_d3:
 
 formatted_date = selected_date.strftime('%d/%m/%Y')
 
-note = st.text_input("📝 Note (optional — shown in the app)", placeholder="e.g. Spare parts order, urgent delivery")
+default_note = f"From pro forma {pf_number(pf)}" if pf else ""
+note = st.text_input("📝 Note (optional — shown in the app)", value=default_note,
+                     placeholder="e.g. Spare parts order, urgent delivery", key=f"note_{pf_id}")
 
 # ── 2. CLIENT ──
 st.subheader("2. Client")
@@ -384,6 +562,10 @@ with col_refresh:
     if st.button("🔄", help="Reload customers"):
         st.session_state.customers_db = load_customers(); st.rerun()
 
+default_company=default_address=default_zip=""
+default_city=default_country=default_vat=""; default_region=""
+default_salutation="Mr."; default_full_name=""
+
 if selected_customer_idx > 0:
     cust = customers[selected_customer_idx-1]
     default_company    = cust.get("company_name","")
@@ -395,10 +577,23 @@ if selected_customer_idx > 0:
     default_vat        = cust.get("vat_number","")
     default_salutation = cust.get("salutation","Mr.") or "Mr."
     default_full_name  = cust.get("contact_name","") or ""
-else:
-    default_company=default_address=default_zip=""
-    default_city=default_country=default_vat=""; default_region=""
-    default_salutation="Mr."; default_full_name=""
+elif pf:
+    default_company = pf.get("client_company") or ""
+    default_address = pf.get("address") or ""
+    default_zip     = pf.get("zip") or ""
+    default_city    = pf.get("city") or ""
+    default_region  = pf.get("region") or ""
+    default_country = pf.get("country") or ""
+    # If the same company exists in the customers table, borrow VAT / contact details
+    matched = next((c for c in customers
+                    if (c.get("company_name") or "").strip().lower() == default_company.strip().lower()), None)
+    if matched:
+        default_vat        = matched.get("vat_number","") or ""
+        default_salutation = matched.get("salutation","Mr.") or "Mr."
+        default_full_name  = matched.get("contact_name","") or ""
+    default_vat = pf.get("vat_number") or default_vat
+
+tok = f"{pf_id}_{selected_customer_idx}"
 
 include_attn = st.checkbox("Include 'To the attn. of' line?", value=False)
 salutation=""; full_name=""
@@ -407,18 +602,18 @@ if include_attn:
     with col_s:
         sal_opts = ["Mr.","Ms.","Dr.","Messrs."]
         sal_idx  = sal_opts.index(default_salutation) if default_salutation in sal_opts else 0
-        salutation = st.selectbox("Salutation", sal_opts, index=sal_idx)
+        salutation = st.selectbox("Salutation", sal_opts, index=sal_idx, key=f"sal_{tok}")
     with col_n:
-        full_name = st.text_input("Full Name (optional)", value=default_full_name)
+        full_name = st.text_input("Full Name (optional)", value=default_full_name, key=f"fullname_{tok}")
 
-company    = st.text_input("Company Name *", value=default_company)
-address    = st.text_input("Address", value=default_address)
+company    = st.text_input("Company Name *", value=default_company, key=f"company_{tok}")
+address    = st.text_input("Address", value=default_address, key=f"address_{tok}")
 col3,col4,col5 = st.columns(3)
-with col3: zip_code = st.text_input("Zip", value=default_zip)
-with col4: city = st.text_input("City", value=default_city)
-with col5: region = st.text_input("Region", value=default_region, placeholder="(optional)")
-country    = st.text_input("Country", value=default_country)
-vat_number = st.text_input("Tax ID / VAT code / Partita IVA", value=default_vat)
+with col3: zip_code = st.text_input("Zip", value=default_zip, key=f"zip_{tok}")
+with col4: city = st.text_input("City", value=default_city, key=f"city_{tok}")
+with col5: region = st.text_input("Region", value=default_region, placeholder="(optional)", key=f"region_{tok}")
+country    = st.text_input("Country", value=default_country, key=f"country_{tok}")
+vat_number = st.text_input("Tax ID / VAT code / Partita IVA", value=default_vat, key=f"vat_{tok}")
 
 # ── 3. DELIVERY ADDRESS ──
 st.subheader("3. Delivery Address")
@@ -466,10 +661,22 @@ with col_t1:
     delivery_terms = st.selectbox("Delivery Terms", delivery_terms_options+["— custom —"])
     if delivery_terms == "— custom —":
         delivery_terms = st.text_input("Custom Delivery Terms", placeholder="e.g. DAP Tokyo")
+
     payment_terms_options = st.session_state.payment_terms_db
-    payment = st.selectbox("Payment Terms", payment_terms_options+["— custom —"])
+    pf_payment = (pf.get("payment_terms") or "") if pf else ""
+    pay_choices = payment_terms_options + ["— custom —"]
+    if pf_payment in payment_terms_options:
+        pay_idx = payment_terms_options.index(pf_payment)
+    elif pf_payment:
+        pay_idx = len(payment_terms_options)
+    else:
+        pay_idx = 0
+    payment = st.selectbox("Payment Terms", pay_choices,
+                           index=min(pay_idx, len(pay_choices)-1), key=f"payment_sel_{pf_id}")
     if payment == "— custom —":
-        payment = st.text_input("Custom Payment Terms", placeholder="e.g. 60 days from invoice")
+        payment = st.text_input("Custom Payment Terms", placeholder="e.g. 60 days from invoice",
+                                value=pf_payment if pf_payment not in payment_terms_options else "",
+                                key=f"payment_custom_{pf_id}")
         if payment and payment not in payment_terms_options:
             if st.button("💾 Save this payment term", key="save_pt"):
                 save_payment_term(payment)
@@ -496,8 +703,20 @@ with col_t2:
 st.subheader("5. Currency & Price Type")
 col_cur, col_pt = st.columns(2)
 with col_cur:
-    currency_choice = st.selectbox("Currency (ISO)", CURRENCIES)
-    currency = st.text_input("ISO currency code", placeholder="e.g. AED") if currency_choice == "— custom —" else currency_choice
+    pf_cur = (pf.get("currency") or "").strip().upper() if pf else ""
+    if pf_cur in CURRENCIES:
+        cur_idx = CURRENCIES.index(pf_cur)
+    elif pf_cur:
+        cur_idx = len(CURRENCIES) - 1
+    else:
+        cur_idx = 0
+    currency_choice = st.selectbox("Currency (ISO)", CURRENCIES, index=cur_idx, key=f"currency_sel_{pf_id}")
+    if currency_choice == "— custom —":
+        currency = st.text_input("ISO currency code", placeholder="e.g. AED",
+                                 value=pf_cur if pf_cur not in CURRENCIES else "",
+                                 key=f"currency_custom_{pf_id}")
+    else:
+        currency = currency_choice
 with col_pt:
     global_price_type = st.radio("Price type", ["Cliente","Rivenditore"], horizontal=True, key="fattura_price_type")
     if st.session_state.get("_fattura_last_price_type") != global_price_type:
@@ -514,15 +733,6 @@ with col_pt:
 # ── 6. LINE ITEMS ──
 st.subheader("6. Line Items")
 st.caption("Select from catalogue or choose '— custom item —' to type manually.")
-
-EXTRA_ITEMS = [
-    ("Packing charges", "Spese di imballaggio", "Packing charges", "Spese di imballaggio"),
-    ("Packing and shipping charges", "Spese di imballaggio e spedizione", "Packing and shipping charges", "Spese di imballaggio e spedizione"),
-    ("Shipping charges", "Spese di spedizione", "Shipping charges", "Spese di spedizione"),
-]
-EXTRA_ITEM_LABELS = [f"🇬🇧 {e[0]} / 🇮🇹 {e[1]}" for e in EXTRA_ITEMS]
-EXTRA_ITEM_OFFSET = len(PRODUCT_NAMES)
-ALL_ITEM_NAMES = PRODUCT_NAMES + EXTRA_ITEM_LABELS
 
 items_to_remove = []
 needs_rerun = False
