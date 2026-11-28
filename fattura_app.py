@@ -60,6 +60,7 @@ HEADERS = {
 # ── PRO FORMA SOURCE CONFIG ──────────────────
 # Adjust these if your table / column names differ.
 PROFORMA_TABLE       = "fatture_proforma"        # header table
+PROFORMA_ITEMS_TABLE = "fatture_proforma_items"  # one row per line, linked by proforma_id
 
 def sb_get(table, params):
     """GET from Supabase. Returns (rows, error_message_or_None)."""
@@ -81,6 +82,9 @@ def load_proforma():
     if err:  # maybe there is no created_at column: retry without ordering
         rows, err = sb_get(PROFORMA_TABLE, {"select": "*"})
     return rows, err
+
+def load_proforma_items(pf_id):
+    return sb_get(PROFORMA_ITEMS_TABLE, {"proforma_id": f"eq.{pf_id}", "select": "*", "order": "position.asc"})
 
 def pf_number(p):
     return p.get("invoice_number") or p.get("proforma_number") or p.get("number") or ""
@@ -355,6 +359,46 @@ for _k, _e in enumerate(EXTRA_ITEMS):
 CURRENCIES = ["EUR", "USD", "GBP", "CHF", "CNY", "RUB", "— custom —"]
 HS_CODES   = ["8453.9000","8453.1000","8466.9195","8464.2019","8451.9000","8451.8030","— custom —"]
 
+def proforma_row_to_line(row):
+    """Convert a saved pro forma line into a fattura line item dict."""
+    desc    = (row.get("description") or "").strip()
+    desc_it = (row.get("description_it") or "").strip()
+    details = row.get("details") or ""
+    line = {
+        "product_idx": 0,
+        "description": desc or desc_it,
+        "description_it": desc_it or desc,
+        "details": details, "details_it": details,
+        "qty": to_float(row.get("qty"), 1.0),
+        "unit_price": to_float(row.get("unit_price"), 0.0),
+        "price_type": "Cliente",
+        "is_discount": False, "is_vat": False,
+        "discount_value": 0.0, "linked_anticipo": None,
+        "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
+    }
+    idx = None
+    if row.get("product_id"):
+        idx = next((i for i, pp in PRODUCT_MAP.items() if str(pp.get("id")) == str(row["product_id"])), None)
+    keys = [k.strip().lower() for k in (desc, desc_it) if k]
+    if idx is None:
+        idx = next((PRODUCT_LOOKUP[k] for k in keys if k in PRODUCT_LOOKUP), None)
+    if idx:
+        pr = PRODUCT_MAP[idx]
+        line["product_idx"]    = idx
+        line["description"]    = pr.get("description_eng") or pr["description"]
+        line["description_it"] = pr.get("description", "")
+        line["price_client"]   = float(pr.get("unit_price_client") or 0)
+        line["price_reseller"] = float(pr.get("unit_price_reseller") or 0)
+        return line
+    xidx = next((EXTRA_LOOKUP[k] for k in keys if k in EXTRA_LOOKUP), None)
+    if xidx:
+        extra = EXTRA_ITEMS[xidx - EXTRA_ITEM_OFFSET]
+        line["product_idx"]    = xidx
+        line["description"]    = extra[0]
+        line["description_it"] = extra[1]
+        line["is_extra"]       = True
+    return line
+
 WIDGET_KEY_PREFIXES = ("fattura_prod_", "fattura_up_", "fattura_qty_", "fattura_desc_",
                        "fattura_details_", "anticipo_", "disc_val_")
 
@@ -464,38 +508,41 @@ if doc_source == SOURCE_PF:
         pf_id = str(pf.get("id"))
         st.caption(f"📋 Pro forma: **{pf_number(pf)}** | Client: **{pf.get('client_company','—')}** "
                    f"— client, terms and currency below are prefilled from it (you can still edit them).")
-        if pf.get("document_url"):
-            st.markdown(f"📎 [Open the pro forma PDF]({pf['document_url']})")
         col_imp, col_imp_msg = st.columns([2, 3])
         with col_imp:
-            if st.button("⬇️ Add a line with the pro forma total", key="import_pf_total"):
-                num = pf_number(pf)
-                line = {
-                    "product_idx": 0,
-                    "description": f"Goods as per pro forma {num}",
-                    "description_it": f"Merce come da proforma {num}",
-                    "details": "", "details_it": "",
-                    "qty": 1.0,
-                    "unit_price": to_float(pf.get("total_amount"), 0.0),
-                    "price_type": "Cliente",
-                    "is_discount": False, "is_vat": False,
-                    "discount_value": 0.0, "linked_anticipo": None,
-                    "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
-                }
-                kept = [it for it in st.session_state.fattura_line_items
-                        if it.get("is_discount") or it.get("is_vat")
-                        or it.get("description", "").strip() or it.get("description_it", "").strip()
-                        or it.get("unit_price", 0)]
-                st.session_state.fattura_line_items = kept + [line]
+            if st.button("⬇️ Import line items from this pro forma", key="import_pf_items"):
+                rows, err = load_proforma_items(pf.get("id"))
+                if rows:
+                    new_lines = [proforma_row_to_line(r) for r in rows]
+                    msg = f"✅ {len(new_lines)} line(s) imported — review them in section 6."
+                else:
+                    # pro formas created before lines were stored: one line with the total instead
+                    num = pf_number(pf)
+                    new_lines = [{
+                        "product_idx": 0,
+                        "description": f"Goods as per pro forma {num}",
+                        "description_it": f"Merce come da proforma {num}",
+                        "details": "", "details_it": "",
+                        "qty": 1.0,
+                        "unit_price": to_float(pf.get("total_amount"), 0.0),
+                        "price_type": "Cliente",
+                        "is_discount": False, "is_vat": False,
+                        "discount_value": 0.0, "linked_anticipo": None,
+                        "price_client": 0.0, "price_reseller": 0.0, "is_extra": False,
+                    }]
+                    msg = ("ℹ️ This pro forma has no saved lines (it was created before lines were stored), "
+                           "so one line with its total was added. Edit or split it in section 6.")
+                    if err:
+                        msg += f" [{err[:120]}]"
+                st.session_state.fattura_line_items = new_lines + [
+                    it for it in st.session_state.fattura_line_items if it.get("is_discount") or it.get("is_vat")]
                 clear_line_widget_state()
-                st.session_state["_imported_pf"] = pf_id
+                st.session_state["_pf_import_msg"] = (pf_id, msg)
                 st.rerun()
         with col_imp_msg:
-            if st.session_state.get("_imported_pf") == pf_id:
-                st.success("✅ Line added — edit its description, quantity and price in section 6.")
-            else:
-                st.caption("The individual pro forma lines are not available in the database, so this adds one "
-                           "editable line with the pro forma total. Add or split the rest by hand.")
+            saved = st.session_state.get("_pf_import_msg")
+            if saved and saved[0] == pf_id:
+                st.info(saved[1])
 
 st.divider()
 
