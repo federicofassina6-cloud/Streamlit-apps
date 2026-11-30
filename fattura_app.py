@@ -446,6 +446,7 @@ def add_vat_line():
 # UI
 # ─────────────────────────────────────────────
 st.title("🧾 Fattura Generator")
+st.caption("App version: fattura-v3 (2026-11-30)")
 
 # ── LANGUAGE SELECTOR ──
 st.subheader("📄 Document Language / Lingua del documento")
