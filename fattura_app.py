@@ -402,7 +402,11 @@ def proforma_row_to_line(row):
 WIDGET_KEY_PREFIXES = ("fattura_prod_", "fattura_up_", "fattura_qty_", "fattura_desc_",
                        "fattura_details_", "anticipo_", "disc_val_")
 
+if "line_gen" not in st.session_state:
+    st.session_state.line_gen = 0
+
 def clear_line_widget_state():
+    st.session_state.line_gen += 1  # new keys => the browser cannot reuse stale values (esp. line 1)
     for k in list(st.session_state.keys()):
         if isinstance(k, str) and k.startswith(WIDGET_KEY_PREFIXES):
             del st.session_state[k]
@@ -446,7 +450,7 @@ def add_vat_line():
 # UI
 # ─────────────────────────────────────────────
 st.title("🧾 Fattura Generator")
-st.caption("App version: fattura-v3 (2026-11-30)")
+st.caption("App version: fattura-v4 (2026-11-30)")
 
 # ── LANGUAGE SELECTOR ──
 st.subheader("📄 Document Language / Lingua del documento")
@@ -773,6 +777,7 @@ base_subtotal_live = sum(
     if not it.get("is_discount") and not it.get("is_vat")
 )
 
+G = st.session_state.line_gen
 for i, item in enumerate(st.session_state.fattura_line_items):
 
     with st.container():
@@ -811,7 +816,7 @@ for i, item in enumerate(st.session_state.fattura_line_items):
                     "Reference invoice (advance payment previously received) *",
                     range(len(anticipo_options)),
                     format_func=lambda x: anticipo_options[x],
-                    key=f"anticipo_{i}"
+                    key=f"anticipo_{G}_{i}"
                 )
                 if sel_anticipo_idx > 0:
                     fat = fatture_anticipo[sel_anticipo_idx - 1]
@@ -836,7 +841,7 @@ for i, item in enumerate(st.session_state.fattura_line_items):
                     max_value=0.0,
                     value=float(item.get("discount_value", 0.0)),
                     step=1.0, format="%.2f",
-                    key=f"disc_val_{i}"
+                    key=f"disc_val_{G}_{i}"
                 )
                 item["discount_value"] = discount_val
                 item["unit_price"]     = discount_val
@@ -859,7 +864,7 @@ for i, item in enumerate(st.session_state.fattura_line_items):
                 f"Product #{i+1}",
                 range(len(ALL_ITEM_NAMES)),
                 format_func=lambda x: ALL_ITEM_NAMES[x],
-                key=f"fattura_prod_{i}",
+                key=f"fattura_prod_{G}_{i}",
                 index=item.get("product_idx", 0)
             )
             if prod_idx != item.get("product_idx"):
@@ -883,7 +888,7 @@ for i, item in enumerate(st.session_state.fattura_line_items):
                     item["description"]=""; item["description_it"]=""
                     item["unit_price"]=item["price_client"]=item["price_reseller"]=0.0
                     item["is_extra"]=False
-                st.session_state.pop(f"fattura_up_{i}", None)
+                st.session_state.pop(f"fattura_up_{G}_{i}", None)
                 needs_rerun = True
 
             if 0 < prod_idx < EXTRA_ITEM_OFFSET and prod_idx in PRODUCT_MAP:
@@ -903,23 +908,23 @@ for i, item in enumerate(st.session_state.fattura_line_items):
                     item["description_it"] = st.text_input(
                         "Custom Product Name (IT)",
                         value=item.get("description_it", ""),
-                        key=f"fattura_desc_it_{i}")
+                        key=f"fattura_desc_it_{G}_{i}")
                 else:
                     item["description"] = st.text_input(
                         "Custom Product Name (EN)",
                         value=item.get("description", ""),
-                        key=f"fattura_desc_{i}")
+                        key=f"fattura_desc_{G}_{i}")
 
             if is_italian:
                 item["details_it"] = st.text_input(
                     "Descrizione / Specifiche IT (optional)",
                     value=item.get("details_it",""),
-                    key=f"fattura_details_it_{i}")
+                    key=f"fattura_details_it_{G}_{i}")
             else:
                 item["details"] = st.text_input(
                     "Description / Specs EN (optional)",
                     value=item.get("details",""),
-                    key=f"fattura_details_{i}")
+                    key=f"fattura_details_{G}_{i}")
 
             is_catalogue = 0 < prod_idx < EXTRA_ITEM_OFFSET and prod_idx in PRODUCT_MAP
             db_price = 0.0
@@ -931,7 +936,7 @@ for i, item in enumerate(st.session_state.fattura_line_items):
                 min_value=0.0,
                 value=float(item.get("unit_price", db_price if is_catalogue else 0.0)),
                 step=0.01, format="%.2f",
-                key=f"fattura_up_{i}_{prod_idx}"
+                key=f"fattura_up_{G}_{i}_{prod_idx}"
             )
 
             if is_catalogue and db_price > 0:
@@ -946,7 +951,7 @@ for i, item in enumerate(st.session_state.fattura_line_items):
 
         with c2:
             item["qty"] = st.number_input("Qty", min_value=0.0, value=float(item.get("qty",1.0)),
-                step=1.0, format="%.1f", key=f"fattura_qty_{i}")
+                step=1.0, format="%.1f", key=f"fattura_qty_{G}_{i}")
         with c3:
             line_total = item["qty"] * item["unit_price"]
             st.write(f"**Line Total ({currency})**")
